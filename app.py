@@ -1,416 +1,633 @@
-# -*- coding: utf-8 -*-
-"""
-DataClean: diagnóstico y limpieza de datos
-Aplicación web desarrollada con Streamlit.
-"""
 
+import streamlit as st
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
 from io import BytesIO
 
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-import seaborn as sns
-import streamlit as st
+# ==================================================
+# 1. CONFIGURACIÓN GENERAL
+# ==================================================
 
-# ------------------------------------------------------------
-# CONFIGURACIÓN GENERAL
-# ------------------------------------------------------------
 st.set_page_config(
-    page_title="DataClean | Limpieza de datos",
+    page_title="DataClean",
     page_icon="",
     layout="wide"
 )
 
-sns.set_theme(style="whitegrid")
-pd.set_option("display.max_columns", None)
+# Inicializar variables de sesión
+if "pagina" not in st.session_state:
+    st.session_state.pagina = "Inicio"
 
-st.title("DataClean: diagnóstico y limpieza de datos")
-st.write(
-    "Cargue una base Excel o CSV para evaluar su calidad, "
-    "identificar valores faltantes y posibles valores atípicos, "
-    "y generar una versión procesada."
-)
+if "df_original" not in st.session_state:
+    st.session_state.df_original = None
 
-# ------------------------------------------------------------
-# FUNCIONES
-# ------------------------------------------------------------
-def leer_archivo(archivo):
-    """Lee archivos CSV o Excel cargados mediante Streamlit."""
-    nombre = archivo.name.lower()
+if "df_limpio" not in st.session_state:
+    st.session_state.df_limpio = None
 
-    if nombre.endswith(".csv"):
-        try:
-            return pd.read_csv(archivo)
-        except UnicodeDecodeError:
-            archivo.seek(0)
-            return pd.read_csv(archivo, encoding="latin-1")
+if "columnas_id" not in st.session_state:
+    st.session_state.columnas_id = []
 
-    if nombre.endswith((".xlsx", ".xls")):
-        return pd.read_excel(archivo)
-
-    raise ValueError("Formato no compatible. Utilice CSV, XLSX o XLS.")
+if "limpieza_realizada" not in st.session_state:
+    st.session_state.limpieza_realizada = False
 
 
-def detectar_atipicos(datos, variables):
-    """Calcula límites IQR y cantidad de posibles atípicos."""
+# ==================================================
+# 2. FUNCIONES DE NAVEGACIÓN
+# ==================================================
+
+def ir_a(pagina):
+    st.session_state.pagina = pagina
+
+
+# ==================================================
+# 3. FUNCIONES DE ANÁLISIS
+# ==================================================
+
+def obtener_variables(df):
+    columnas_id = st.session_state.columnas_id
+
+    numericas = [
+        c for c in df.select_dtypes(include=np.number).columns
+        if c not in columnas_id
+    ]
+
+    categoricas = [
+        c for c in df.columns
+        if c not in numericas and c not in columnas_id
+    ]
+
+    return numericas, categoricas
+
+
+def detectar_atipicos(df, variables_numericas):
     limites = {}
-    resultados = []
+    conteos = {}
 
-    for variable in variables:
-        serie = pd.to_numeric(datos[variable], errors="coerce").dropna()
+    for col in variables_numericas:
+        serie = df[col].dropna()
 
-        if serie.empty:
-            limites[variable] = (np.nan, np.nan)
-            resultados.append({
-                "Variable": variable,
-                "Límite inferior": np.nan,
-                "Límite superior": np.nan,
-                "Cantidad de posibles atípicos": 0
-            })
+        if len(serie) == 0:
+            limites[col] = (np.nan, np.nan)
+            conteos[col] = 0
             continue
 
         q1 = serie.quantile(0.25)
         q3 = serie.quantile(0.75)
         iqr = q3 - q1
+
         inferior = q1 - 1.5 * iqr
         superior = q3 + 1.5 * iqr
 
-        limites[variable] = (inferior, superior)
-        mascara = (datos[variable] < inferior) | (datos[variable] > superior)
+        limites[col] = (inferior, superior)
+        conteos[col] = int(
+            ((serie < inferior) | (serie > superior)).sum()
+        )
 
-        resultados.append({
-            "Variable": variable,
-            "Límite inferior": inferior,
-            "Límite superior": superior,
-            "Cantidad de posibles atípicos": int(mascara.sum())
+    return limites, conteos
+
+
+def ejecutar_limpieza(df, numericas, categoricas, limites, metodo):
+    resultado = df.copy()
+
+    # Imputación de variables cuantitativas
+    for col in numericas:
+        if resultado[col].isna().any():
+            if resultado[col].notna().any():
+                resultado[col] = resultado[col].fillna(
+                    resultado[col].median()
+                )
+
+    # Imputación de variables categóricas
+    for col in categoricas:
+        if resultado[col].isna().any():
+            moda = resultado[col].mode(dropna=True)
+
+            if not moda.empty:
+                resultado[col] = resultado[col].fillna(moda.iloc[0])
+
+    # Tratamiento de posibles valores atípicos
+    if metodo == "Winsorización mediante IQR":
+        for col in numericas:
+            inferior, superior = limites[col]
+
+            if pd.notna(inferior) and pd.notna(superior):
+                resultado[col] = resultado[col].clip(
+                    lower=inferior,
+                    upper=superior
+                )
+
+    return resultado
+
+
+# ==================================================
+# 4. ENCABEZADO
+# ==================================================
+
+st.title("DataClean")
+st.caption("Sistema de diagnóstico y limpieza de datos")
+
+st.markdown("---")
+
+
+# ==================================================
+# 5. MENÚ DE NAVEGACIÓN
+# ==================================================
+
+st.subheader("Menú principal")
+
+modulos = [
+    ("Inicio", "Inicio"),
+    ("Cargar datos", "Cargar datos"),
+    ("Exploración", "Exploración"),
+    ("Diagnóstico", "Diagnóstico"),
+    ("Limpieza", "Limpieza"),
+    ("Resultados", "Resultados"),
+    ("Exportar", "Exportar")
+]
+
+# Primera fila de botones
+filas = [
+    modulos[:4],
+    modulos[4:]
+]
+
+for fila in filas:
+    columnas = st.columns(len(fila))
+
+    for columna, (etiqueta, pagina) in zip(columnas, fila):
+        with columna:
+            st.button(
+                etiqueta,
+                key=f"btn_{pagina}",
+                use_container_width=True,
+                type=(
+                    "primary"
+                    if st.session_state.pagina == pagina
+                    else "secondary"
+                ),
+                on_click=ir_a,
+                args=(pagina,)
+            )
+
+st.markdown("---")
+
+
+# ==================================================
+# 6. MÓDULO: INICIO
+# ==================================================
+
+if st.session_state.pagina == "Inicio":
+
+    st.header("Bienvenido a DataClean")
+
+    st.write(
+        "Plataforma para cargar, explorar, diagnosticar "
+        "y limpiar bases de datos mediante Python."
+    )
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        st.metric("Módulos disponibles", "6")
+
+    with col2:
+        st.metric("Formatos admitidos", "Excel / CSV")
+
+    with col3:
+        estado = (
+            "Cargada"
+            if st.session_state.df_original is not None
+            else "Pendiente"
+        )
+        st.metric("Base de datos", estado)
+
+    st.info(
+        "Seleccione Cargar datos para comenzar "
+        "o utilice los botones del menú superior."
+    )
+
+
+# ==================================================
+# 7. MÓDULO: CARGAR DATOS
+# ==================================================
+
+elif st.session_state.pagina == "Cargar datos":
+
+    st.header("Carga de bases de datos")
+
+    archivo = st.file_uploader(
+        "Seleccione un archivo Excel o CSV",
+        type=["xlsx", "xls", "csv"],
+        key="archivo_cargado"
+    )
+
+    if archivo is not None:
+
+        try:
+            if archivo.name.lower().endswith(".csv"):
+                df = pd.read_csv(archivo)
+            else:
+                df = pd.read_excel(archivo)
+
+            st.session_state.df_original = df.copy()
+            st.session_state.df_limpio = None
+            st.session_state.limpieza_realizada = False
+            st.session_state.columnas_id = []
+
+            st.success("Archivo cargado correctamente.")
+
+        except Exception as e:
+            st.error(f"Error al leer el archivo: {e}")
+
+    if st.session_state.df_original is not None:
+
+        df = st.session_state.df_original
+
+        st.subheader("Vista preliminar")
+        st.dataframe(df.head(15), use_container_width=True)
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric("Filas", df.shape[0])
+        col2.metric("Columnas", df.shape[1])
+        col3.metric("Duplicados", int(df.duplicated().sum()))
+
+
+# ==================================================
+# 8. MÓDULO: EXPLORACIÓN
+# ==================================================
+
+elif st.session_state.pagina == "Exploración":
+
+    st.header("Exploración de datos")
+
+    if st.session_state.df_original is None:
+        st.warning("Primero debe cargar una base de datos.")
+    else:
+        df = st.session_state.df_original
+
+        st.subheader("Estructura de la base")
+
+        estructura = pd.DataFrame({
+            "Variable": df.columns,
+            "Tipo de dato": df.dtypes.astype(str).values,
+            "Valores no nulos": df.notna().sum().values,
+            "Valores faltantes": df.isna().sum().values
         })
 
-    return limites, pd.DataFrame(resultados)
+        st.dataframe(estructura, use_container_width=True)
+
+        numericas, categoricas = obtener_variables(df)
+
+        st.subheader("Estadística descriptiva")
+
+        if numericas:
+            st.dataframe(
+                df[numericas].describe().T,
+                use_container_width=True
+            )
+        else:
+            st.info("No se identificaron variables cuantitativas.")
+
+        st.subheader("Distribución de variables")
+
+        if numericas:
+            variable = st.selectbox(
+                "Seleccione una variable cuantitativa:",
+                numericas,
+                key="exploracion_variable"
+            )
+
+            fig, ax = plt.subplots()
+            ax.hist(df[variable].dropna(), bins=15)
+            ax.set_title(f"Distribución de {variable}")
+            ax.set_xlabel(variable)
+            ax.set_ylabel("Frecuencia")
+            st.pyplot(fig)
+            plt.close(fig)
+
+        if categoricas:
+            variable_cat = st.selectbox(
+                "Seleccione una variable categórica:",
+                categoricas,
+                key="exploracion_categoria"
+            )
+
+            frecuencias = df[variable_cat].value_counts(
+                dropna=False
+            )
+
+            st.dataframe(
+                frecuencias.rename("Frecuencia").to_frame(),
+                use_container_width=True
+            )
 
 
-def construir_excel(datos):
-    """Devuelve el contenido de un Excel en memoria."""
-    salida = BytesIO()
-    with pd.ExcelWriter(salida, engine="openpyxl") as writer:
-        datos.to_excel(writer, index=False, sheet_name="Base limpia")
-    salida.seek(0)
-    return salida.getvalue()
+# ==================================================
+# 9. MÓDULO: DIAGNÓSTICO
+# ==================================================
 
+elif st.session_state.pagina == "Diagnóstico":
 
-# ------------------------------------------------------------
-# CARGA DEL ARCHIVO
-# ------------------------------------------------------------
-archivo = st.file_uploader(
-    "Seleccione su base de datos",
-    type=["xlsx", "xls", "csv"],
-    help="Puede cargar archivos Excel o CSV."
-)
+    st.header("Diagnóstico de calidad de datos")
 
-if archivo is None:
-    st.info("Para comenzar, cargue un archivo Excel o CSV.")
-    st.stop()
-
-try:
-    df = leer_archivo(archivo)
-except Exception as error:
-    st.error(f"No fue posible leer el archivo: {error}")
-    st.stop()
-
-if df.empty:
-    st.error("El archivo no contiene registros.")
-    st.stop()
-
-st.success(f"Archivo cargado correctamente: {archivo.name}")
-
-# Usar una clave asociada al archivo para evitar conservar resultados
-# de una carga anterior.
-clave_archivo = f"{archivo.name}_{archivo.size}"
-if st.session_state.get("clave_archivo") != clave_archivo:
-    st.session_state["clave_archivo"] = clave_archivo
-    st.session_state.pop("df_limpio", None)
-
-# ------------------------------------------------------------
-# VISTA PRELIMINAR Y CONFIGURACIÓN
-# ------------------------------------------------------------
-st.subheader("1. Vista preliminar")
-col_a, col_b = st.columns(2)
-col_a.metric("Observaciones", f"{df.shape[0]:,}")
-col_b.metric("Variables", f"{df.shape[1]:,}")
-st.dataframe(df.head(10), use_container_width=True)
-
-st.subheader("2. Configuración de variables")
-columnas_id = st.multiselect(
-    "Seleccione las columnas identificadoras que deben excluirse "
-    "del análisis de valores atípicos:",
-    options=list(df.columns),
-    default=[
-        c for c in df.columns
-        if str(c).strip().lower() in
-        {"id", "dni", "codigo", "código", "nro", "número"}
-    ]
-)
-
-variables_numericas = [
-    c for c in df.select_dtypes(include=np.number).columns
-    if c not in columnas_id
-]
-variables_categoricas = [
-    c for c in df.columns
-    if c not in variables_numericas and c not in columnas_id
-]
-
-st.caption(
-    "Las columnas identificadoras se conservan en la base, "
-    "pero no se imputan ni se evalúan como variables de análisis."
-)
-st.write("Variables cuantitativas:", variables_numericas or "Ninguna")
-st.write("Variables categóricas:", variables_categoricas or "Ninguna")
-
-# ------------------------------------------------------------
-# DIAGNÓSTICO
-# ------------------------------------------------------------
-st.subheader("3. Diagnóstico inicial")
-
-faltantes = df.isna().sum()
-total_faltantes = int(faltantes.sum())
-duplicados = int(df.duplicated().sum())
-
-tabla_faltantes = pd.DataFrame({
-    "Variable": df.columns,
-    "Tipo de dato": [str(df[c].dtype) for c in df.columns],
-    "Valores faltantes": [int(faltantes[c]) for c in df.columns],
-    "Porcentaje faltante": [
-        round(float(faltantes[c] / len(df) * 100), 2) for c in df.columns
-    ]
-})
-st.dataframe(tabla_faltantes, use_container_width=True)
-
-limites_iqr, tabla_atipicos = detectar_atipicos(df, variables_numericas)
-total_atipicos = (
-    int(tabla_atipicos["Cantidad de posibles atípicos"].sum())
-    if not tabla_atipicos.empty else 0
-)
-
-m1, m2, m3 = st.columns(3)
-m1.metric("Valores faltantes", f"{total_faltantes:,}")
-m2.metric("Posibles valores atípicos", f"{total_atipicos:,}")
-m3.metric("Registros duplicados", f"{duplicados:,}")
-
-st.markdown("**Detección de posibles valores atípicos mediante IQR**")
-if tabla_atipicos.empty:
-    st.info("No hay variables cuantitativas para evaluar valores atípicos.")
-else:
-    st.dataframe(
-        tabla_atipicos.round(3),
-        use_container_width=True,
-        hide_index=True
-    )
-
-# Gráficos del diagnóstico
-g1, g2 = st.columns(2)
-
-with g1:
-    st.markdown("**Valores faltantes por variable**")
-    fig, ax = plt.subplots(figsize=(7, 4))
-    faltantes.plot(kind="bar", ax=ax, color="steelblue")
-    ax.set_ylabel("Cantidad")
-    ax.set_xlabel("Variable")
-    ax.tick_params(axis="x", rotation=60)
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-
-with g2:
-    st.markdown("**Posibles valores atípicos por variable**")
-    fig, ax = plt.subplots(figsize=(7, 4))
-    if not tabla_atipicos.empty:
-        sns.barplot(
-            data=tabla_atipicos,
-            x="Variable",
-            y="Cantidad de posibles atípicos",
-            color="indianred",
-            ax=ax
-        )
-        ax.tick_params(axis="x", rotation=60)
+    if st.session_state.df_original is None:
+        st.warning("Primero debe cargar una base de datos.")
     else:
-        ax.text(0.5, 0.5, "No hay variables cuantitativas",
-                ha="center", va="center")
-        ax.set_xticks([])
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
+        df = st.session_state.df_original
 
-# ------------------------------------------------------------
-# OPCIONES DE LIMPIEZA
-# ------------------------------------------------------------
-st.subheader("4. Tratamiento de datos")
+        st.subheader("Identificación de columnas identificadoras")
 
-if total_faltantes == 0 and total_atipicos == 0:
-    st.success(
-        "No se detectaron valores faltantes ni posibles valores atípicos "
-        "con los criterios aplicados. La base puede conservarse sin cambios."
-    )
-else:
-    st.warning(
-        "Se detectaron posibles problemas de calidad. Revise las opciones "
-        "de tratamiento y considere si son adecuadas para su investigación."
-    )
+        columnas_id = st.multiselect(
+            "Seleccione las columnas que son identificadores "
+            "y que no deben tratarse como variables cuantitativas:",
+            options=list(df.columns),
+            default=st.session_state.columnas_id,
+            key="seleccion_id"
+        )
 
-metodo_atipicos = st.radio(
-    "Tratamiento de posibles valores atípicos:",
-    options=[
-        "Winsorización mediante límites IQR",
-        "Conservar los valores originales"
-    ],
-    horizontal=True
-)
+        st.session_state.columnas_id = columnas_id
 
-if st.button("Ejecutar diagnóstico y limpieza", type="primary"):
-    df_limpio = df.copy()
-    registro = []
+        numericas, categoricas = obtener_variables(df)
 
-    # Imputación de variables cuantitativas con mediana.
-    for variable in variables_numericas:
-        cantidad = int(df_limpio[variable].isna().sum())
-        if cantidad > 0:
-            mediana = df_limpio[variable].median()
-            if pd.notna(mediana):
-                df_limpio[variable] = df_limpio[variable].fillna(mediana)
-                registro.append({
-                    "Variable": variable,
-                    "Procedimiento": "Imputación con mediana",
-                    "Cantidad de celdas": cantidad
-                })
+        faltantes = df.isna().sum()
+        total_faltantes = int(faltantes.sum())
+        duplicados = int(df.duplicated().sum())
 
-    # Imputación de variables categóricas con moda.
-    for variable in variables_categoricas:
-        cantidad = int(df_limpio[variable].isna().sum())
-        if cantidad > 0:
-            moda = df_limpio[variable].mode(dropna=True)
-            if not moda.empty:
-                df_limpio[variable] = df_limpio[variable].fillna(moda.iloc[0])
-                registro.append({
-                    "Variable": variable,
-                    "Procedimiento": "Imputación con moda",
-                    "Cantidad de celdas": cantidad
-                })
+        limites, conteos = detectar_atipicos(df, numericas)
+        total_atipicos = sum(conteos.values())
 
-    # Winsorización con límites calculados sobre la base original.
-    if metodo_atipicos == "Winsorización mediante límites IQR":
-        for variable in variables_numericas:
-            inferior, superior = limites_iqr[variable]
-            if pd.notna(inferior) and pd.notna(superior):
-                mascara = (
-                    (df_limpio[variable] < inferior) |
-                    (df_limpio[variable] > superior)
-                )
-                cantidad = int(mascara.sum())
-                if cantidad > 0:
-                    df_limpio[variable] = df_limpio[variable].clip(
-                        lower=inferior,
-                        upper=superior
-                    )
-                    registro.append({
-                        "Variable": variable,
-                        "Procedimiento": "Winsorización mediante IQR",
-                        "Cantidad de celdas": cantidad
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric("Valores faltantes", total_faltantes)
+        col2.metric("Posibles atípicos", total_atipicos)
+        col3.metric("Filas duplicadas", duplicados)
+
+        st.subheader("Valores faltantes")
+
+        tabla_faltantes = pd.DataFrame({
+            "Variable": df.columns,
+            "Cantidad": faltantes.values,
+            "Porcentaje": (
+                faltantes.values / len(df) * 100
+                if len(df) > 0 else 0
+            )
+        })
+
+        st.dataframe(
+            tabla_faltantes,
+            use_container_width=True
+        )
+
+        st.subheader("Posibles valores atípicos")
+
+        tabla_atipicos = pd.DataFrame({
+            "Variable": list(conteos.keys()),
+            "Cantidad de posibles atípicos": list(conteos.values())
+        })
+
+        st.dataframe(
+            tabla_atipicos,
+            use_container_width=True
+        )
+
+        st.caption(
+            "La detección se realiza mediante el criterio "
+            "del rango intercuartílico (IQR)."
+        )
+
+        if total_faltantes == 0 and total_atipicos == 0:
+            st.success(
+                "No se detectaron valores faltantes ni posibles "
+                "atípicos según el criterio utilizado."
+            )
+
+
+# ==================================================
+# 10. MÓDULO: LIMPIEZA
+# ==================================================
+
+elif st.session_state.pagina == "Limpieza":
+
+    st.header("Procesamiento y limpieza de datos")
+
+    if st.session_state.df_original is None:
+        st.warning("Primero debe cargar una base de datos.")
+    else:
+        df = st.session_state.df_original
+
+        numericas, categoricas = obtener_variables(df)
+        limites, conteos = detectar_atipicos(df, numericas)
+
+        total_faltantes = int(df.isna().sum().sum())
+        total_atipicos = sum(conteos.values())
+
+        st.write("Resumen del diagnóstico:")
+
+        col1, col2 = st.columns(2)
+        col1.metric("Valores faltantes", total_faltantes)
+        col2.metric("Posibles atípicos", total_atipicos)
+
+        metodo = st.selectbox(
+            "Seleccione el tratamiento de posibles atípicos:",
+            [
+                "Winsorización mediante IQR",
+                "No modificar valores atípicos"
+            ],
+            key="metodo_atipicos"
+        )
+
+        st.info(
+            "Los valores faltantes cuantitativos se imputarán "
+            "con la mediana y los categóricos con la moda. "
+            "Los identificadores seleccionados no se imputan."
+        )
+
+        if st.button(
+            "Ejecutar limpieza",
+            type="primary",
+            use_container_width=True
+        ):
+
+            df_resultado = ejecutar_limpieza(
+                df,
+                numericas,
+                categoricas,
+                limites,
+                metodo
+            )
+
+            st.session_state.df_limpio = df_resultado
+            st.session_state.limpieza_realizada = True
+
+            st.success("Proceso de limpieza finalizado.")
+
+        if st.session_state.limpieza_realizada:
+            st.success(
+                "La base procesada está disponible "
+                "en los módulos Resultados y Exportar."
+            )
+
+
+# ==================================================
+# 11. MÓDULO: RESULTADOS
+# ==================================================
+
+elif st.session_state.pagina == "Resultados":
+
+    st.header("Comparación de resultados")
+
+    if not st.session_state.limpieza_realizada:
+        st.warning(
+            "Primero debe ejecutar el proceso de limpieza."
+        )
+    else:
+        original = st.session_state.df_original
+        limpio = st.session_state.df_limpio
+
+        numericas, _ = obtener_variables(original)
+
+        st.subheader("Comparación de valores faltantes")
+
+        comparacion = pd.DataFrame({
+            "Variable": original.columns,
+            "Antes": original.isna().sum().values,
+            "Después": limpio.isna().sum().values
+        })
+
+        st.dataframe(comparacion, use_container_width=True)
+
+        if numericas:
+
+            st.subheader("Comparación de estadísticos")
+
+            filas = []
+
+            for col in numericas:
+                for momento, base in [
+                    ("Antes", original),
+                    ("Después", limpio)
+                ]:
+                    filas.append({
+                        "Variable": col,
+                        "Momento": momento,
+                        "Media": base[col].mean(),
+                        "Mediana": base[col].median(),
+                        "Desviación estándar": base[col].std()
                     })
 
-    st.session_state["df_limpio"] = df_limpio
-    st.session_state["registro_limpieza"] = pd.DataFrame(registro)
+            st.dataframe(
+                pd.DataFrame(filas),
+                use_container_width=True
+            )
 
-# ------------------------------------------------------------
-# RESULTADOS Y COMPARACIÓN
-# ------------------------------------------------------------
-if "df_limpio" in st.session_state:
-    df_limpio = st.session_state["df_limpio"]
-    registro = st.session_state.get("registro_limpieza", pd.DataFrame())
+            variable = st.selectbox(
+                "Seleccione una variable para comparar:",
+                numericas,
+                key="resultado_variable"
+            )
 
-    st.subheader("5. Resultados de la limpieza")
-    st.success("Proceso de procesamiento finalizado.")
+            fig, ax = plt.subplots()
 
-    if registro.empty:
-        st.write("No fue necesario modificar celdas de la base de datos.")
+            ax.boxplot(
+                [
+                    original[variable].dropna(),
+                    limpio[variable].dropna()
+                ],
+                tick_labels=["Antes", "Después"]
+            )
+
+            ax.set_title(f"Comparación de {variable}")
+            ax.set_ylabel(variable)
+
+            st.pyplot(fig)
+            plt.close(fig)
+
+        col1, col2 = st.columns(2)
+
+        col1.metric(
+            "Filas originales",
+            original.shape[0]
+        )
+
+        col2.metric(
+            "Filas procesadas",
+            limpio.shape[0]
+        )
+
+
+# ==================================================
+# 12. MÓDULO: EXPORTAR
+# ==================================================
+
+elif st.session_state.pagina == "Exportar":
+
+    st.header("Exportación de datos")
+
+    if not st.session_state.limpieza_realizada:
+        st.warning(
+            "Primero debe ejecutar el proceso de limpieza."
+        )
     else:
-        st.markdown("**Registro de procedimientos aplicados**")
-        st.dataframe(registro, use_container_width=True, hide_index=True)
+        df_limpio = st.session_state.df_limpio
 
-    v1, v2, v3 = st.columns(3)
-    v1.metric("Observaciones finales", f"{df_limpio.shape[0]:,}")
-    v2.metric("Faltantes finales", f"{int(df_limpio.isna().sum().sum()):,}")
-    v3.metric("Duplicados finales", f"{int(df_limpio.duplicated().sum()):,}")
+        st.success("Base procesada lista para descargar.")
 
-    st.markdown("**Comparación de valores faltantes**")
-    comparacion_faltantes = pd.DataFrame({
-        "Variable": df.columns,
-        "Antes": df.isna().sum().values,
-        "Después": df_limpio.isna().sum().values
-    })
-    st.dataframe(comparacion_faltantes, use_container_width=True, hide_index=True)
-
-    if variables_numericas:
-        filas = []
-        for variable in variables_numericas:
-            for momento, base in [("Antes", df), ("Después", df_limpio)]:
-                filas.append({
-                    "Variable": variable,
-                    "Momento": momento,
-                    "Media": base[variable].mean(),
-                    "Mediana": base[variable].median(),
-                    "Desviación estándar": base[variable].std()
-                })
-
-        st.markdown("**Estadísticos descriptivos antes y después**")
         st.dataframe(
-            pd.DataFrame(filas).round(3),
-            use_container_width=True,
-            hide_index=True
+            df_limpio.head(15),
+            use_container_width=True
         )
 
-        variable_grafico = st.selectbox(
-            "Seleccione una variable cuantitativa para comparar:",
-            variables_numericas
+        st.subheader("Descargar base de datos")
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+            salida = BytesIO()
+
+            df_limpio.to_excel(
+                salida,
+                index=False,
+                engine="openpyxl"
+            )
+
+            st.download_button(
+                "Descargar Excel",
+                data=salida.getvalue(),
+                file_name="base_limpia.xlsx",
+                mime=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
+                use_container_width=True
+            )
+
+        with col2:
+            datos_csv = df_limpio.to_csv(
+                index=False
+            ).encode("utf-8-sig")
+
+            st.download_button(
+                "Descargar CSV",
+                data=datos_csv,
+                file_name="base_limpia.csv",
+                mime="text/csv",
+                use_container_width=True
+            )
+
+        st.caption(
+            "Los registros duplicados se reportan, "
+            "pero no se eliminan automáticamente."
         )
 
-        fig, axes = plt.subplots(1, 2, figsize=(10, 4))
-        sns.boxplot(y=df[variable_grafico], ax=axes[0], color="salmon")
-        axes[0].set_title("Antes del tratamiento")
-        sns.boxplot(y=df_limpio[variable_grafico], ax=axes[1],
-                    color="lightgreen")
-        axes[1].set_title("Después del tratamiento")
-        fig.suptitle(variable_grafico)
-        fig.tight_layout()
-        st.pyplot(fig)
-        plt.close(fig)
 
-    st.markdown("**Vista previa de la base procesada**")
-    st.dataframe(df_limpio.head(20), use_container_width=True)
+# ==================================================
+# 13. PIE DE PÁGINA
+# ==================================================
 
-    # --------------------------------------------------------
-    # DESCARGAS
-    # --------------------------------------------------------
-    st.subheader("6. Descargar base procesada")
-    d1, d2 = st.columns(2)
+st.markdown("---")
 
-    with d1:
-        st.download_button(
-            "Descargar Excel",
-            data=construir_excel(df_limpio),
-            file_name="base_datos_limpia.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
-
-    with d2:
-        csv_bytes = df_limpio.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            "Descargar CSV",
-            data=csv_bytes,
-            file_name="base_datos_limpia.csv",
-            mime="text/csv"
-        )
-
-    st.caption(
-        "Los registros duplicados se informan, pero no se eliminan "
-        "automáticamente. Los posibles valores atípicos no necesariamente "
-        "son errores; valide cada decisión según el contexto de los datos."
-    )
+st.caption(
+    "DataClean | Sistema de diagnóstico y limpieza de datos"
+)
